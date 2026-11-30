@@ -6,6 +6,8 @@ import xml.etree.ElementTree as ET
 
 from typing import Literal, Optional
 
+import pytest
+
 from specialwords._utils.model_base import (
     _get_element,
     Model,
@@ -1238,6 +1240,12 @@ class TestXmlSerialization:
             message_count_details=MessageCountDetails(active_message_count=12),
         )
         assert_xml_equals(_get_element(xml_model), basic_xml)
+
+    @pytest.mark.parametrize("value", [None, 42, 1.5, True])
+    def test_unserializable_value_raises_value_error(self, value):
+        """A non-string value with no XML metadata raises ValueError, not a TypeError from the message."""
+        with pytest.raises(ValueError, match=f"Could not serialize value into xml: {value!r}"):
+            _get_element(value)
 
 
 class TestXmlDeserializerAttribute:
