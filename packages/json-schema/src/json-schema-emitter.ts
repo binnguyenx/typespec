@@ -16,6 +16,7 @@ import {
 import {
   type BooleanLiteral,
   type DiagnosticTarget,
+  type DiscriminatedUnion,
   type Enum,
   type EnumMember,
   type IntrinsicType,
@@ -36,6 +37,7 @@ import {
   explainStringTemplateNotSerializable,
   getDeprecated,
   getDirectoryPath,
+  getDiscriminatedUnion,
   getDiscriminator,
   getDoc,
   getExamples,
@@ -59,6 +61,7 @@ import {
   resolveEncodedEnumMemberValue,
   sanitizePathSegment,
   serializeValueAsJson,
+  walkPropertiesInherited,
 } from "@typespec/compiler";
 import { DuplicateTracker } from "@typespec/compiler/utils";
 import { stringify } from "yaml";
@@ -92,6 +95,15 @@ import { includeDerivedModel } from "./utils.js";
  */
 function isAnonymousExpression(type: JsonSchemaDeclaration): boolean {
   return type.expression && !type.name;
+}
+
+/** Find the closest model with an indexer, starting with the model itself and going through its base models. */
+function findModelWithIndexer(model: Model): Model | undefined {
+  let current: Model | undefined = model;
+  while (current && !current.indexer) {
+    current = current.baseModel;
+  }
+  return current;
 }
 
 /** @internal */
@@ -438,6 +450,11 @@ export class JsonSchemaEmitter extends TypeEmitter<Record<string, any>, JSONSche
     union: Union,
     oneOf = isOneOf(this.emitter.getProgram(), union),
   ): ObjectBuilder<unknown> {
+    const [discriminated] = getDiscriminatedUnion(this.emitter.getProgram(), union);
+    if (discriminated) {
+      return this.#discriminatedUnionSchema(discriminated);
+    }
+
     const emitted = this.emitter.emitUnionVariants(union);
     if (oneOf) {
       return new ObjectBuilder({ oneOf: emitted });
@@ -477,6 +494,121 @@ export class JsonSchemaEmitter extends TypeEmitter<Record<string, any>, JSONSche
       }
     }
     return new ObjectBuilder({ anyOf: variants });
+  }
+
+  /** Schema for a union using `@discriminated`. Each variant is constrained by its discriminator value. */
+  #discriminatedUnionSchema(union: DiscriminatedUnion): ObjectBuilder<unknown> {
+    const variants = new ArrayBuilder();
+    for (const variant of union.type.variants.values()) {
+      let schema: ObjectBuilder<unknown>;
+      if (typeof variant.name === "string") {
+        schema =
+          union.options.envelope === "none"
+            ? this.#discriminatedVariantSchema(union, variant.name, variant.type)
+            : this.#variantEnvelopeSchema(union, variant.name, variant.type);
+      } else if (union.options.envelope === "none") {
+        schema = this.#defaultVariantSchema(union, variant.type);
+      } else {
+        // How a default variant is serialized in an envelope is not specified.
+        continue;
+      }
+      this.#applyConstraints(variant, schema);
+      variants.push(schema);
+    }
+    return new ObjectBuilder({ oneOf: variants });
+  }
+
+  #variantEnvelopeSchema(
+    { options }: DiscriminatedUnion,
+    name: string,
+    type: Type,
+  ): ObjectBuilder<unknown> {
+    const properties = new ObjectBuilder();
+    setProperty(properties, options.discriminatorPropertyName, { type: "string", const: name });
+    setProperty(properties, options.envelopePropertyName, this.emitter.emitTypeReference(type));
+
+    const schema = new ObjectBuilder({
+      type: "object",
+      properties,
+      required: [options.discriminatorPropertyName, options.envelopePropertyName],
+    });
+    if (this.emitter.getOptions()["seal-object-schemas"]) {
+      setProperty(schema, "unevaluatedProperties", { not: {} });
+    }
+    return schema;
+  }
+
+  #discriminatedVariantSchema(
+    { options }: DiscriminatedUnion,
+    name: string,
+    type: Type,
+  ): ObjectBuilder<unknown> {
+    const propertyName = options.discriminatorPropertyName;
+    if (type.kind !== "Model" || this.#definesDiscriminator(type, propertyName)) {
+      return this.#referenceSchema(type);
+    }
+
+    const discriminator = { type: "string", const: name };
+    const isDeclaration = type.name !== "" && this.declarationName(type) !== undefined;
+    if (isDeclaration && !this.#restrictsAdditionalProperties(type)) {
+      const schema = this.#referenceSchema(type);
+      setProperty(schema, "properties", { [propertyName]: discriminator });
+      setProperty(schema, "required", [propertyName]);
+      return schema;
+    }
+
+    // The variant is either inline already, or its schema would reject the discriminator if referenced.
+    const properties = this.#getAllModelProperties(type) as ObjectBuilder<unknown>;
+    setProperty(properties, propertyName, discriminator);
+    const schema = new ObjectBuilder({
+      type: "object",
+      properties,
+      required: [...new Set([propertyName, ...(this.#getAllRequiredModelProperties(type) ?? [])])],
+    });
+    this.#applyModelIndexer(schema, findModelWithIndexer(type) ?? type);
+    this.#applyConstraints(type, schema);
+    return schema;
+  }
+
+  /** The default variant applies only when the discriminator is not the one of another variant. */
+  #defaultVariantSchema(
+    { options, variants }: DiscriminatedUnion,
+    type: Type,
+  ): ObjectBuilder<unknown> {
+    const schema = this.#referenceSchema(type);
+    setProperty(schema, "not", {
+      properties: { [options.discriminatorPropertyName]: { enum: [...variants.keys()] } },
+      required: [options.discriminatorPropertyName],
+    });
+    return schema;
+  }
+
+  #referenceSchema(type: Type): ObjectBuilder<unknown> {
+    const reference = this.emitter.emitTypeReference(type);
+    compilerAssert(reference.kind === "code", "Unexpected non-code result from emit reference");
+    return new ObjectBuilder(reference.value);
+  }
+
+  /** Whether the model already requires the discriminator property with a literal value. */
+  #definesDiscriminator(model: Model, propertyName: string): boolean {
+    for (const property of walkPropertiesInherited(model)) {
+      if (property.name === propertyName) {
+        return (
+          !property.optional &&
+          (property.type.kind === "String" || property.type.kind === "EnumMember")
+        );
+      }
+    }
+    return false;
+  }
+
+  /** Whether the schema emitted for the model restricts properties the model doesn't define. */
+  #restrictsAdditionalProperties(model: Model): boolean {
+    return (
+      findModelWithIndexer(model) !== undefined ||
+      (this.emitter.getOptions()["seal-object-schemas"] === true &&
+        !model.derivedModels.some(includeDerivedModel))
+    );
   }
 
   unionVariants(union: Union): EmitterOutput<object> {
