@@ -824,24 +824,31 @@ export function createTypeRelationChecker(program: Program, checker: Checker): T
     if (!isNumericAssignableToNumericScalar(source.numericValue, target)) {
       return false;
     }
-    const min = getMinValueAsNumeric(program, target);
-    const max = getMaxValueAsNumeric(program, target);
-    const minExclusive = getMinValueExclusiveAsNumeric(program, target);
-    const maxExclusive = getMaxValueExclusiveAsNumeric(program, target);
-    if (min && source.numericValue.lt(min)) {
-      return false;
-    }
-    if (minExclusive && source.numericValue.lte(minExclusive)) {
-      return false;
-    }
-    if (max && source.numericValue.gt(max)) {
-      return false;
-    }
+    return findBrokenRangeConstraint(source.numericValue, target) === undefined;
+  }
 
-    if (maxExclusive && source.numericValue.gte(maxExclusive)) {
-      return false;
+  /** Find the range constraint set on the scalar or property that the value doesn't satisfy. */
+  function findBrokenRangeConstraint(
+    value: Numeric,
+    target: Scalar | ModelProperty,
+  ): string | undefined {
+    const min = getMinValueAsNumeric(program, target);
+    if (min && value.lt(min)) {
+      return `@minValue(${min})`;
     }
-    return true;
+    const minExclusive = getMinValueExclusiveAsNumeric(program, target);
+    if (minExclusive && value.lte(minExclusive)) {
+      return `@minValueExclusive(${minExclusive})`;
+    }
+    const max = getMaxValueAsNumeric(program, target);
+    if (max && value.gt(max)) {
+      return `@maxValue(${max})`;
+    }
+    const maxExclusive = getMaxValueExclusiveAsNumeric(program, target);
+    if (maxExclusive && value.gte(maxExclusive)) {
+      return `@maxValueExclusive(${maxExclusive})`;
+    }
+    return undefined;
   }
 
   function isNumericAssignableToNumericScalar(source: Numeric, target: Scalar) {
@@ -880,17 +887,46 @@ export function createTypeRelationChecker(program: Program, checker: Checker): T
     if (source.kind === "StringTemplate") {
       return true;
     }
-    const len = source.value.length;
-    const min = getMinLength(program, target);
-    const max = getMaxLength(program, target);
-    if (min && len < min) {
-      return false;
-    }
-    if (max && len > max) {
-      return false;
-    }
+    return findBrokenLengthConstraint(source.value.length, target) === undefined;
+  }
 
-    return true;
+  /** Find the length constraint set on the scalar or property that the length doesn't satisfy. */
+  function findBrokenLengthConstraint(
+    length: number,
+    target: Scalar | ModelProperty,
+  ): string | undefined {
+    const min = getMinLength(program, target);
+    if (min !== undefined && length < min) {
+      return `@minLength(${min})`;
+    }
+    const max = getMaxLength(program, target);
+    if (max !== undefined && length > max) {
+      return `@maxLength(${max})`;
+    }
+    return undefined;
+  }
+
+  /** Find the constraint set on the property itself, not on its type, that a value of the given type doesn't satisfy. */
+  function findBrokenPropertyConstraint(source: Type, target: ModelProperty): string | undefined {
+    switch (source.kind) {
+      case "Number":
+        return findBrokenRangeConstraint(source.numericValue, target);
+      case "String":
+        return findBrokenLengthConstraint(source.value.length, target);
+      case "Tuple": {
+        const min = getMinItems(program, target);
+        if (min !== undefined && source.values.length < min) {
+          return `@minItems(${min})`;
+        }
+        const max = getMaxItems(program, target);
+        if (max !== undefined && source.values.length > max) {
+          return `@maxItems(${max})`;
+        }
+        return undefined;
+      }
+      default:
+        return undefined;
+    }
   }
 
   function areModelsRelated(
@@ -942,6 +978,21 @@ export function createTypeRelationChecker(program: Program, checker: Checker): T
         );
         if (!related) {
           errors.push(...wrapUnassignablePropertyErrors(sourceProperty, propErrors));
+        } else if (isObjectValueProperty(sourceProperty)) {
+          // Only values have to satisfy the constraints of the property, not other models.
+          const constraint = findBrokenPropertyConstraint(sourceProperty.type, prop);
+          if (constraint) {
+            errors.push(
+              ...wrapUnassignablePropertyErrors(sourceProperty, [
+                createUnassignableDiagnostic(
+                  sourceProperty.type,
+                  prop.type,
+                  diagnosticTarget,
+                  `Value doesn't satisfy ${constraint} set on property '${prop.name}'.`,
+                ),
+              ]),
+            );
+          }
         }
       }
     }
@@ -997,9 +1048,12 @@ export function createTypeRelationChecker(program: Program, checker: Checker): T
   }
   /** If we should check for this specific property */
   function shouldCheckExcessProperty(prop: ModelProperty) {
-    return (
-      prop.node?.kind === SyntaxKind.ObjectLiteralProperty && prop.node.parent === prop.model?.node
-    );
+    return isObjectValueProperty(prop) && prop.node?.parent === prop.model?.node;
+  }
+
+  /** If the property comes from an object value `#{}`, directly or spread from another one. */
+  function isObjectValueProperty(prop: ModelProperty) {
+    return prop.node?.kind === SyntaxKind.ObjectLiteralProperty;
   }
 
   function getProperty(model: Model, name: string): ModelProperty | undefined {
